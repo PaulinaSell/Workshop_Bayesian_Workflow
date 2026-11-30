@@ -5,7 +5,7 @@ format:
   html:
     toc: true
     toc-location: left
-    tbl-cap-location: bottom
+    # toc-expand: false
     title-block-banner: false
     number-sections: false
     embed-resources: true
@@ -16,11 +16,11 @@ format:
 project:
   pre-render: typst compile figures/dag.typ figures/dag.svg
 execute:
-  cache: refresh
+  cache: true
 ---
 
-This notebook contains some of the material covered during the two-day *[Bayesian Workflow](https://avehtari.github.io/Bayesian-Workflow/)* workshop at Karolinska Institutet in late November 2026.
-It is intended for those who are relatively new to Bayesian statistics and the workflow.
+This notebook contains some of the material covered during the two-day *[Bayesian Workflow](https://avehtari.github.io/Bayesian-Workflow/)* workshop in late November 2026.
+It is intended for those who are relatively new to Bayesian statistics and workflow.
 
 The workshop was organized by Simon Steiger, Frida Smids, Paulina Sell and Younes Laalou. \
 Find more events and information [on our website](https://learnbayes.se). 
@@ -191,6 +191,7 @@ write.csv(data, "data/data.csv", row.names = FALSE)
 
 Let's plot the data.
 
+### Air pollution and blood pressure by CKD
 ```{r}
 #| label: plot_AP_BP
 #| code-fold: true
@@ -212,7 +213,7 @@ data |>
   adjust_font(fontsize = 10)
 ```
 
-
+### Age and blood pressure by CKD
 ```{r}
 #| label: plot_age_BP
 #| code-fold: true
@@ -249,17 +250,21 @@ $$
 \end{aligned}
 $$
 
-**Likelihood**
+### Likelihood
 
-- $\text{BP}_i \sim \mathcal{N}(\mu_i, \sigma)$: We assume each person's observed blood pressure comes from a normal distribution. Its centre is $\mu_i$, the *expected* BP for person $i$. $\sigma$ is the spread, so how far individual values spread around that expectation.
+- With the first line of the model, we assume each person's observed blood pressure comes from a normal distribution. 
+Its mean is $\mu_i$, the *expected* BP for person $i$. $\sigma$ is the spread, so how far individual values spread around that expectation.
 
-**Parameters and priors**
+### Parameters and priors
 
-- $\alpha$ (**intercept**): The expected BP when AP and age are zero. With this prior $\mathcal{N}(120, 10)$ we express that we believe this value is most likely around 120 mmHg.
-- $\beta_{\text{AP}[j]}$ (**air pollution slope by CKD group**): The change in BP for each unit increase in AP.
-The index $j$ means there are *two* slopes, one per CKD group. The prior $\mathcal{N}(1.5, 2)$ expresses the belief that higher pollution increases BP, but it is wide enough to allow no effect or even a negative effect.
-- $\beta_{\text{age}}$ (**age slope**): The change in expected BP for each year.
-- $\sigma$ (**residual standard deviation**): How much the individual BP values vary around $\mu_i$. It must be positive, so we give it an $\operatorname{Exponential}(0.1)$ prior.
+| Parameter | Name | Interpretation |
+|:---|:---|:---|
+| $\alpha$ | Intercept | The expected BP when AP and age are zero. With the prior $\mathcal{N}(120, 10)$ we express that we believe this value is most likely around 120 mmHg. |
+| $\beta_{\text{AP}[j]}$ | Air pollution slope by CKD group | The change in BP for each unit increase in AP. The index $j$ means there are *two* slopes, one per CKD group. The prior $\mathcal{N}(1.5, 2)$ expresses the belief that higher pollution increases BP, but it is wide enough to allow no effect or even a negative effect. |
+| $\beta_{\text{age}}$ | Age slope | The change in expected BP for each year. |
+| $\sigma$ | Residual standard deviation | How much the individual BP values vary around $\mu_i$. It must be positive, so we give it an $\operatorname{Exponential}(0.1)$ prior. |
+
+: Model parameters and their priors {#tbl-priors tbl-colwidths="[12,23,65]"}
 
 ## Prior prediction
 
@@ -418,15 +423,11 @@ Now we'll have a look at how the four chains moved around to explore the posteri
 #| label: traceplot_1
 #| code-fold: true
 
-old_par <- par(xaxt = "n")
-
 traceplot(
   m_AP_BP,
   lwd = 1,
   col = c("#45032c", "#6f0344", "#aa166f", "#eca7c9")
 )
-
-par(old_par)
 ```
 
 Above, you can see the "history" of the four chains exploring our five parameters. 
@@ -461,21 +462,31 @@ You can see a few examples of bad looking traceplots [here](https://arviz-devs.g
 ## Visualize the results
 Now let's visualize our results!
 
+We want to plot the posterior median and uncertainty for the effect of AP on BP.
+In order to see the interaction, we'll plot this for both CKD and non-CKD seperately.
+The goal is to create a line that represents the BP increase per increase in AP exposure.
+So we need to calculate the predicted BP for the whole range of AP values. 
+
+We start by defining this AP sequence.
+Then we create an empty, three-dimensional array. 
+An array is like a matrix but with more dimensions.
+The dimensions are *posterior samples* x *CKD status* x *AP values*
+
+In the `for` loop, we go through these dimensions and fill in a predicted BP value for every cell.
 ```{r}
 #| label: prep_posterior_plot
-#| code-fold: true
 
 age_value <- 55 # we plot the line for one age (otherwise we'd need another dimension)
 
 post_samples <- extract.samples(m_AP_BP)
 
-APseq <- seq(from = 1, to = 30, by = 0.5)
+APseq <- seq(from = 1, to = 30, by = 0.5) # AP values
 
 n_samples <- nrow(post_samples$a)
 n_x <- length(APseq)
 n_ckd <- 2
 
-pred_bp <- array(dim = c(n_samples, n_ckd, n_x))
+pred_bp <- array(dim = c(n_samples, n_ckd, n_x)) # create empty array
 
 for (i in 1:n_samples) {
   for (j in 1:n_ckd) {
@@ -484,6 +495,14 @@ for (i in 1:n_samples) {
       post_samples$b_age_BP[i] * age_value
   }
 }
+```
+
+
+Now we summarise the draws so that we can plot them.
+We open another array and fill it with the specified quantiles of predicted BP for every AP value and CKD status.
+
+```{r}
+#| label: summarize_draws
 
 summarise_draws <- function(pred, x_values, quantiles = c(0.1, 0.5, 0.9)) {
   pred_dims <- dim(pred)
@@ -504,6 +523,8 @@ summarise_draws <- function(pred, x_values, quantiles = c(0.1, 0.5, 0.9)) {
 
 bp_summary <- summarise_draws(pred_bp, APseq)
 ```
+
+Now we first open the plot and define the dimensions and axis titles, then we run a `for` loop over CKD status and add both the shaded area between the 10th and 90th quantile and the posterior median.
 
 ```{r}
 #| label: posterior_plot
@@ -539,7 +560,131 @@ legend(
 
 # Postprocessing
 ## Downstream quantities
-### Attributable cases of high BP (>130)
+
 What if AP was 0 for everybody?
-What if AP was below 5 for everybody?
+
+```{r}
+#| label: post_pred_AP_0
+
+n <- length(data$age)
+
+df_post <- data.frame(post_samples)
+
+
+sim_post <- function(df_post, AP, CKD, age) {
+  n <- length(age)
+  a <- cbind(df_post$a.1, df_post$a.2)
+  b_AP_BP <- cbind(df_post$b_AP_BP.1, df_post$b_AP_BP.2)
+  b_age_BP <- df_post$b_age_BP
+
+  out <- matrix(nrow = nrow(df_post), ncol = n)
+
+  all_persons <- 1:n
+
+  for (person in all_persons) {
+    BP <- a[, CKD[person]] +
+      b_AP_BP[, CKD[person]] * AP[person] +
+      b_age_BP * age[person]
+
+    out[, person] <- BP
+  }
+  out
+}
+
+sim_no_AP <- sim_post(df_post, rep(0, n), data$CKD, data$age)
+```
+
+What if AP was reduced by 50% for everyone?
+
+```{r}
+#| label: post_pred_AP_0_2
+
+lower_AP <- data$AP / 2
+
+sim_AP_lower <- sim_post(df_post, lower_AP, data$CKD, data$age)
+```
+
 What if we prevented all CKD?
+
+```{r}
+#| label: post_pred_CKD_1
+
+sim_noCKD <- sim_post(df_post, data$AP, rep(1, n), data$age)
+```
+
+What if we prevented all CKD and reduced AP to zero? 
+
+```{r}
+#| label: post_pred_CKD_1_AP
+
+sim_noCKD_noAP <- sim_post(df_post, rep(0, n), rep(1, n), data$age)
+```
+
+Plot the scenarios: 
+
+
+```{r}
+#| label: plot_dens_post_pred
+
+dens(sim_no_AP, col = "#E77D72", lwd = 2, lty = 2, xlim = c(120, 160))
+dens(sim_AP_lower, col = "#7291e7ff", lwd = 2, lty = 3, add = T)
+dens(sim_noCKD, col = "#72e7b0ff", lwd = 2, lty = 4, add = T)
+dens(sim_noCKD_noAP, col = "black", lwd = 2, lty = 1, add = T)
+legend(
+  x = "topright",
+  legend = c("no_AP", "halfed_AP", "no_CKD", "no_CKD_no_AP"),
+  lty = c(2, 3, 4, 1),
+  lwd = 2,
+  col = c("#E77D72", "#7291e7ff", "#72e7b0ff", "black")
+)
+```
+
+
+```{r}
+#| label: prep_plot_scenario
+
+sim_observed <- sim_post(df_post, data$AP, data$CKD, data$age)
+
+scenario_list <- list(
+  observed = sim_observed,
+  no_AP = sim_no_AP,
+  halved_AP = sim_AP_lower,
+  no_CKD = sim_noCKD,
+  no_CKD_no_AP = sim_noCKD_noAP
+)
+
+n_draws <- nrow(df_post)
+mean_BP_observed <- rowMeans(sim_observed)
+
+plot_data <- data.frame()
+
+for (scenario in names(scenario_list)) {
+  mean_BP <- rowMeans(scenario_list[[scenario]]) # population mean BP, per draw
+  diff_BP <- mean_BP - mean_BP_observed # contrast vs status quo
+
+  scenario_rows <- data.frame(
+    scenario = scenario,
+    draw = 1:n_draws,
+    mean_BP = mean_BP,
+    diff_BP = diff_BP
+  )
+  plot_data <- rbind(plot_data, scenario_rows)
+}
+
+# order of scenarios
+plot_data$scenario <- factor(plot_data$scenario, levels = names(scenario_list))
+```
+
+
+```{r}
+#| label: plot_scenario
+
+plot_data |>
+  tidyplot(x = scenario, y = mean_BP, color = scenario) |>
+  add_violin(draw_quantiles = c(0.05, 0.5, 0.95)) |>
+  adjust_y_axis_title("Population mean BP") |>
+  adjust_x_axis(rotate_labels = TRUE) |>
+  remove_legend() |>
+  adjust_size(width = 90, height = 80) |>
+  adjust_font(fontsize = 10)
+```

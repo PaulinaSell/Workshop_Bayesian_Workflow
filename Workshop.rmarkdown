@@ -1,0 +1,691 @@
+---
+title: "Workshop on Bayesian Workflow"
+subtitle: "26-27 November 2026"
+format:
+  html:
+    toc: true
+    toc-location: left
+    # toc-expand: false
+    title-block-banner: false
+    number-sections: false
+    embed-resources: true
+    # page-layout: full
+    theme:
+        - yeti
+        - styles/custom.scss
+project:
+  pre-render: typst compile figures/dag.typ figures/dag.svg
+execute:
+  cache: true
+---
+
+This notebook contains some of the material covered during the two-day *[Bayesian Workflow](https://avehtari.github.io/Bayesian-Workflow/)* workshop in late November 2026.
+It is intended for those who are relatively new to Bayesian statistics and workflow.
+
+The workshop was organized by Simon Steiger, Frida Smids, Paulina Sell and Younes Laalou. \
+Find more events and information [on our website](https://learnbayes.se). 
+
+# Simulation and priors
+
+The first exercise is to simulate a dataset that we can then use to build a statistical model.
+
+## Simulating data
+
+We'll simulate data on air pollution (AP), chronic kidney disease (CKD), age, and systolic blood pressure (BP).
+The goal is not to make is super realistic, but if the variables and their relationships make a little bit of sense, it's easier to think about.
+
+![Relationships between AP, CKD, age and BP](figures/dag.svg){#fig-dag fig-align="left" width="50%"}
+
+In our dataset, exposure to AP increases BP, while having CKD makes this effect stronger. 
+With older age, the risk to develop CKD increases, and so does BP.
+
+Let's first set up the workspace. 
+
+```{r}
+#| label: load_packages
+#| message: false
+#| error: false
+
+library(rethinking)
+```
+
+### Air pollution
+
+We start by simulating the independent variables, meaning those that don't have an arrow pointing at them.
+These are AP and age.
+We could imagine different air pollutants here, but we'll go with a common one: fine particulate matter, PM~2.5~.
+Real air pollution measurements often follow a right-skewed shape with most values falling within a "commonly observed" range, but some places are much more polluted, so we have a heavy tail to the right. 
+Distributions that give us something similar are gamma or log-normal.
+
+```{r}
+#| label: sim_AP
+
+n <- 1000 # simulating 1000 individuals
+AP <- rgamma(n, 8, 2)
+# exp(log(10) + rnorm(n, 0, 0.3))
+
+summary(AP)
+```
+
+### Age
+
+Simulating age is very straightforward.
+We use the uniform distribution so that the whole range between 55 and 95 years is covered nicely.
+
+```{r}
+#| label: sim_age
+
+age <- round(runif(n, 55, 95))
+summary(age)
+```
+
+
+### Chronic kidney disease
+
+CKD is next and it depends on age.
+Older people have a higher risk to develop CKD.
+
+![](figures/dag.svg){#fig-dag fig-align="left" width="50%"}
+
+This is why we first set the effect for age on CKD, so how much the risk to develop CKD increases with each year.
+
+```{r}
+#| label: beta_age_CKD
+
+b_age_CKD <- 0.3
+```
+
+I set it to `r b_age_CKD` here, which is definitely not evidence-based :') 
+
+CKD status is binary, so we need to assign yes / no to everybody.
+And this assignment should be based on the age of each individual. 
+Soo... ??
+
+We first assign a *probability* to have CKD to everybody.
+
+```{r}
+#| label: prob_CKD
+
+prob_CKD <- inv_logit(-2.5 + ((age - mean(age)) * b_age_CKD))
+prob_CKD[1:5]
+```
+
+Above, we center the age variable by subtracting the mean from everybody's age, then we multiply by the effect (`b_age_CKD`) from above.
+`inv_logit` transforms everything to be between 0 and 1 (which we need here, because we want *probabilities*) and the -2.5 means "not likely" in log-odds space.
+So the "baseline risk" to have CKD is quite low.
+(Btw, we set -2.5 by just trying different values and looking at the results which feels weird but it's okay!)
+
+The next step is more straightforward again, we just sample from a Bernoulli distribution, using the individual *probabilities* to have CKD.
+
+```{r}
+#| label: sim_CKD
+
+CKD <- rbern(n, prob_CKD) + 1
+table(CKD)
+```
+
+By `+ 1` we make the `[0, 1]` variable a `[1, 2]` variable, with `1` being no CKD and `2` being CKD.
+This is necessary if we don't want to estimate an offset between the two, but the effects in both CKD groups.
+We'll see this in the model code later.
+
+### Systolic blood pressure
+
+Now we want to add a blood pressure value for each person in the sample.
+We first set the effects of age, AP and CKD status on BP as well as noise (`sigma_BP`) for BP.
+
+```{r}
+#| label: effects_BP
+
+a_BP <- c(110, 120) # direct effect of CKD on BP
+b_age_BP <- 0.27
+b_AP_BP <- c(1.3, 2.2) # interaction
+sigma_BP <- 5
+```
+
+`b_AP_BP` creates the interaction: the effect of air pollution on BP is `r b_AP_BP[1]` for people without CKD and `r b_AP_BP[2]` for people with CKD.
+
+Now we are ready to simulate BP. 
+We sample from a normal distribution again and use the effects we set above together with the variables we have simulated to "modify" the mean.
+Then we just add a bit of noise and round the results with `sigma_BP`.
+
+```{r}
+#| label: sim_BP
+
+BP <- round(
+  rnorm(
+    n,
+    mean = a_BP[CKD] +
+      b_age_BP * age +
+      b_AP_BP[CKD] * AP,
+    sd = sigma_BP
+  ),
+  1
+)
+```
+
+The last thing we'll add is an ID variable.
+
+```{r}
+#| label: id
+
+id <- 1:n
+```
+
+Now we add everything to a dataframe and save it.
+
+```{r}
+#| label: save_data
+
+data <- data.frame(
+  id,
+  age,
+  BP,
+  CKD,
+  AP
+)
+
+write.csv(data, "data/data.csv", row.names = FALSE)
+```
+
+## Plotting the data
+
+Let's plot the data.
+
+### Air pollution and blood pressure by CKD
+```{r}
+#| label: plot_AP_BP
+#| code-fold: true
+#| fig-width: 9
+#| fig-height: 4
+
+library(tidyplots)
+
+data <- read.csv("data/data.csv")
+data$CKD <- as.factor(data$CKD)
+
+data |>
+  tidyplot(x = AP, y = BP, color = CKD) |>
+  add_data_points(alpha = 0.7) |>
+  # add_curve_fit(method = "lm") |>
+  adjust_y_axis_title("systolic blood pressure") |>
+  adjust_x_axis_title("air pollution") |>
+  adjust_size(width = 90, height = 80) |>
+  adjust_font(fontsize = 10)
+```
+
+### Age and blood pressure by CKD
+```{r}
+#| label: plot_age_BP
+#| code-fold: true
+#| fig-width: 9
+#| fig-height: 4
+
+data |>
+  tidyplot(x = age, y = BP, color = CKD) |>
+  add_data_points(alpha = 0.7) |>
+  # add_curve_fit(method = "lm") |>
+  adjust_y_axis_title("systolic blood pressure") |>
+  adjust_x_axis_title("age") |>
+  adjust_size(width = 90, height = 80) |>
+  adjust_font(fontsize = 10)
+```
+
+Great! Now we can move on to modeling :)
+
+# Parameter estimation
+
+## Statistical model
+
+This is the full statistical model.
+I'll explain the parameters below, but take a second and see if you can find something familiar in there from the simulation steps.
+
+$$
+\begin{aligned}
+\text{BP}_i &\sim \mathcal{N}(\mu_i, \sigma) \\
+\mu_i &= \alpha_{[\text{CKD}[i]]} + \beta_{\text{AP}[\text{CKD}[i]]} \text{AP}_i + \beta_{\text{age}} \text{age}_i \\
+\alpha &\sim \mathcal{N}(120, 10) \\
+\beta_{\text{AP}[j]} &\sim \mathcal{N}(1.5, 2) \\
+\beta_{\text{age}} &\sim \mathcal{N}(0, 2) \\
+\sigma &\sim \operatorname{Exponential}(0.1)
+\end{aligned}
+$$
+
+### Likelihood
+
+- With the first line of the model, we assume each person's observed blood pressure comes from a normal distribution. 
+Its mean is $\mu_i$, the *expected* BP for person $i$. $\sigma$ is the spread, so how far individual values spread around that expectation.
+
+### Parameters and priors
+
+| Parameter | Name | Interpretation |
+|:---|:---|:---|
+| $\alpha$ | Intercept | The expected BP when AP and age are zero. With the prior $\mathcal{N}(120, 10)$ we express that we believe this value is most likely around 120 mmHg. |
+| $\beta_{\text{AP}[j]}$ | Air pollution slope by CKD group | The change in BP for each unit increase in AP. The index $j$ means there are *two* slopes, one per CKD group. The prior $\mathcal{N}(1.5, 2)$ expresses the belief that higher pollution increases BP, but it is wide enough to allow no effect or even a negative effect. |
+| $\beta_{\text{age}}$ | Age slope | The change in expected BP for each year. |
+| $\sigma$ | Residual standard deviation | How much the individual BP values vary around $\mu_i$. It must be positive, so we give it an $\operatorname{Exponential}(0.1)$ prior. |
+
+: Model parameters and their priors {#tbl-priors tbl-colwidths="[12,23,65]"}
+
+## Prior prediction
+
+Let's check if our priors make sense.
+We draw 20 values from the priors for $\alpha$ and $\beta_{\text{AP}}$.
+Then we plot all of these lines.
+This plot tells us which relationships between AP and BP the prior "thinks" are possible.
+
+```{r}
+#| label: prior_pred_sim_AP_BP
+#| cache: false
+
+n <- 20
+sim_a <- rnorm(n, 120, 10)
+sim_b_AP <- rnorm(n, 0, 2)
+
+AP_seq <- seq(from = 1, to = 30, length.out = 30)
+
+plot(
+  NULL,
+  xlim = c(1, 30),
+  ylim = c(80, 160),
+  xlab = "air pollution",
+  ylab = "blood pressure"
+)
+for (i in 1:n) {
+  mu <- sim_a[i] + sim_b_AP[i] * AP_seq
+  lines(AP_seq, mu, lwd = 1, col = "#870052")
+}
+```
+
+Looks good!
+
+Now we continue with age and blood pressure:
+
+```{r}
+#| label: prior_pred_sim_age_BP
+#| cache: false
+
+n <- 20
+sim_a <- rnorm(n, 120, 10)
+sim_b_age <- rnorm(n, 0, 2)
+
+age_seq <- seq(from = 55, to = 95, length.out = 40)
+
+plot(
+  NULL,
+  xlim = c(55, 95),
+  ylim = c(80, 160),
+  xlab = "age",
+  ylab = "blood pressure"
+)
+for (i in 1:n) {
+  mu <- sim_a[i] + sim_b_age[i] * age_seq
+  lines(age_seq, mu, lwd = 1, col = "#870052")
+}
+```
+
+This is not ideal, but okay for our purpose, because we have enough data.
+We could have improved the prior for age by centering the variable, so that we set it for the *mean* age (as we did when assigning the probabilities to have CKD).
+Here, we instead set the prior for a newborn, which is a bit less intuitive and harder to do right.
+
+## Fitting the model
+
+Now we are ready to fit the model.
+Notice how similar the model code is to our simulation code and the statistical model!
+Once you have these things, it's really easy to fill out the model. 
+
+```{r}
+#| label: model
+#| output: false
+
+data <- as.list(read.csv("data/data.csv"))
+
+m_AP_BP <- ulam(
+  alist(
+    BP ~ dnorm(mu, sigma),
+    mu <- a[CKD] + b_AP_BP[CKD] * AP + b_age_BP * age,
+    a[CKD] ~ dnorm(120, 10),
+    b_AP_BP[CKD] ~ dnorm(0, 2),
+    b_age_BP ~ dnorm(0, 2),
+    sigma ~ dexp(1)
+  ),
+  data = data,
+  chains = 4,
+  iter = 1000
+)
+```
+
+Let's see whether the model recovered the parameters we set in the simulation!
+
+```{r}
+#| echo: false
+#| comment: ""
+
+true_values <- list(
+  a_BP = a_BP,
+  b_AP_BP = b_AP_BP,
+  b_age_BP = b_age_BP,
+  sigma_BP = sigma_BP
+)
+
+for (name in names(true_values)) {
+  values <- paste(round(true_values[[name]], 2), collapse = ", ")
+  cat(sprintf("%-10s = %s\n", name, values))
+}
+```
+
+```{r}
+#| label: precis
+
+precis(m_AP_BP, depth = 2)
+```
+
+```{r}
+#| label: precis_save
+#| include: false
+#| echo: false
+
+precis <- precis(m_AP_BP, depth = 2)
+```
+
+Isn't that satisfying <:
+
+# Model validation & visualization
+Before we explore what we can do with these results, we should look at a few things to make sure the model worked fine.
+This is of course way more important when working with real data, because we obviously can't just check if our model found the "real" effects.
+
+## Identify issues in estimation
+There are a few things we can easily check in every model. 
+These give us hints on whether we can trust the model.
+
+### Rhat
+In the `precis` output above, the $\hat{R}$ value (`rhat`) indicates whether the four Markov chain Monte Carlo (MCMC) chains have converged, meaning if they agree with each other.
+A value of less than 1.01 is generally considered good.\
+All of our $\hat{R}$ values are below 1.01, which is good! 
+But of course, a good $\hat{R}$ value doesn't mean that the model is right.
+The chains could converge on the same wrong answer.
+
+### Effective Sample Size (ESS)
+<!-- In the right column, we also find `ESS_bulk`.
+These values tell us something about how much we can trust our results (for the _bulk_ of our posterior distribution). \ -->
+When the MCMC algorithm moves around the parameter space we want to learn about, each new step (or iteration) is dependent on the last one.
+This means that the samples we generate are somewhat correlated.
+The ESS value gives us an idea of how many _truly independent_ samples would give us the same quality of information as the correlated samples.
+Let's take one of our parameters, `b_age_BP` as an example.
+The ESS for the bulk of the posterior distribution is `r round(precis$ess_bulk[5], 0)`.
+This means that, in simple terms, our estimate is as good as `r round(precis$ess_bulk[5], 0)` independent samples. 
+This corresponds to `r round(precis$ess_bulk[5] / ((1000 / 2) * 4), 2)*100`% of our total samples, which is okay.
+
+### Trace Plots
+
+Now we'll have a look at how the four chains moved around to explore the posteriors of the parameters.
+
+```{r}
+#| label: traceplot_1
+#| code-fold: true
+
+traceplot(
+  m_AP_BP,
+  lwd = 1,
+  col = c("#45032c", "#6f0344", "#aa166f", "#eca7c9")
+)
+```
+
+Above, you can see the "history" of the four chains exploring our five parameters. 
+The x-axis shows the iterations.
+The shaded first half of the sampling process is the warmup phase and is not included in the results.
+You can see how the chains needed a few iterations just to get to the right region of the posterior.
+There are smart ways to tell the sampler where it should start sampling, but as you can see, the chains settled on their regions way before warmup was over, so this is okay here.
+
+But in order to judge whether the chains have converged or not, we should "zoom" into the second half of sampling.
+
+```{r}
+#| label: traceplot_2
+#| code-fold: true
+
+old_par <- par(xaxt = "n")
+
+traceplot(
+  m_AP_BP,
+  window = c(501, 1000),
+  lwd = 1,
+  col = c("#45032c", "#6f0344", "#aa166f", "#eca7c9"),
+  bg = "white"
+)
+
+par(old_par)
+```
+
+This looks like the chains agree with each other.
+If some of the chains would have been stuck in some region and you could distinguish them from one another, that would be a sign that something went wrong. 
+You can see a few examples of bad looking traceplots [here](https://arviz-devs.github.io/EABM/Chapters/MCMC_diagnostics.html#trace-plots). 
+
+## Visualize the results
+Now let's visualize our results!
+
+We want to plot the posterior median and uncertainty for the effect of AP on BP.
+In order to see the interaction, we'll plot this for both CKD and non-CKD seperately.
+The goal is to create a line that represents the BP increase per increase in AP exposure.
+So we need to calculate the predicted BP for the whole range of AP values. 
+
+We start by defining this AP sequence.
+Then we create an empty, three-dimensional array. 
+An array is like a matrix but with more dimensions.
+The dimensions are *posterior samples* x *CKD status* x *AP values*
+
+In the `for` loop, we go through these dimensions and fill in a predicted BP value for every cell.
+```{r}
+#| label: prep_posterior_plot
+
+age_value <- 55 # we plot the line for one age (otherwise we'd need another dimension)
+
+post_samples <- extract.samples(m_AP_BP)
+
+APseq <- seq(from = 1, to = 30, by = 0.5) # AP values
+
+n_samples <- nrow(post_samples$a)
+n_x <- length(APseq)
+n_ckd <- 2
+
+pred_bp <- array(dim = c(n_samples, n_ckd, n_x)) # create empty array
+
+for (i in 1:n_samples) {
+  for (j in 1:n_ckd) {
+    pred_bp[i, j, ] <- post_samples$a[i, j] +
+      post_samples$b_AP_BP[i, j] * APseq +
+      post_samples$b_age_BP[i] * age_value
+  }
+}
+```
+
+
+Now we summarise the draws so that we can plot them.
+We open another array and fill it with the specified quantiles of predicted BP for every AP value and CKD status.
+
+```{r}
+#| label: summarize_draws
+
+summarise_draws <- function(pred, x_values, quantiles = c(0.1, 0.5, 0.9)) {
+  pred_dims <- dim(pred)
+  n_ckd <- pred_dims[2]
+  out <- array(dim = c(length(quantiles), tail(pred_dims, 2)))
+
+  for (i in seq_along(quantiles)) {
+    for (j in 1:n_x) {
+      for (k in 1:n_ckd) {
+        draws_j <- pred[, k, j] # all posterior draws for AP value j
+        out[i, k, j] <- quantile(draws_j, prob = quantiles[i])
+      }
+    }
+  }
+
+  out
+}
+
+bp_summary <- summarise_draws(pred_bp, APseq)
+```
+
+Now we first open the plot and define the dimensions and axis titles, then we run a `for` loop over CKD status and add both the shaded area between the 10th and 90th quantile and the posterior median.
+
+```{r}
+#| label: posterior_plot
+#| code-fold: true
+
+plot(
+  NULL,
+  xlim = range(APseq),
+  ylim = range(c(bp_summary[1, 1, ], bp_summary[3, 2, ])),
+  xlab = "Air pollution",
+  ylab = "Predicted BP (mmHg)"
+)
+
+color <- c("cornflowerblue", "#870052")
+
+for (i in 1:n_ckd) {
+  shade(
+    rbind(bp_summary[1, i, ], bp_summary[3, i, ]),
+    APseq,
+    col = col.alpha(color[i], 0.2)
+  )
+  lines(APseq, bp_summary[2, i, ], col = color[i], lwd = 2)
+}
+
+legend(
+  "topleft",
+  legend = c("No CKD", "CKD"),
+  col = c("cornflowerblue", "#870052"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+# Postprocessing
+## Downstream quantities
+
+What if AP was 0 for everybody?
+
+```{r}
+#| label: post_pred_AP_0
+
+n <- length(data$age)
+
+df_post <- data.frame(post_samples)
+
+
+sim_post <- function(df_post, AP, CKD, age) {
+  n <- length(age)
+  a <- cbind(df_post$a.1, df_post$a.2)
+  b_AP_BP <- cbind(df_post$b_AP_BP.1, df_post$b_AP_BP.2)
+  b_age_BP <- df_post$b_age_BP
+
+  out <- matrix(nrow = nrow(df_post), ncol = n)
+
+  all_persons <- 1:n
+
+  for (person in all_persons) {
+    BP <- a[, CKD[person]] +
+      b_AP_BP[, CKD[person]] * AP[person] +
+      b_age_BP * age[person]
+
+    out[, person] <- BP
+  }
+  out
+}
+
+sim_no_AP <- sim_post(df_post, rep(0, n), data$CKD, data$age)
+```
+
+What if AP was reduced by 50% for everyone?
+
+```{r}
+#| label: post_pred_AP_0_2
+
+lower_AP <- data$AP / 2
+
+sim_AP_lower <- sim_post(df_post, lower_AP, data$CKD, data$age)
+```
+
+What if we prevented all CKD?
+
+```{r}
+#| label: post_pred_CKD_1
+
+sim_noCKD <- sim_post(df_post, data$AP, rep(1, n), data$age)
+```
+
+What if we prevented all CKD and reduced AP to zero? 
+
+```{r}
+#| label: post_pred_CKD_1_AP
+
+sim_noCKD_noAP <- sim_post(df_post, rep(0, n), rep(1, n), data$age)
+```
+
+Plot the scenarios: 
+
+
+```{r}
+#| label: plot_dens_post_pred
+
+dens(sim_no_AP, col = "#E77D72", lwd = 2, lty = 2, xlim = c(120, 160))
+dens(sim_AP_lower, col = "#7291e7ff", lwd = 2, lty = 3, add = T)
+dens(sim_noCKD, col = "#72e7b0ff", lwd = 2, lty = 4, add = T)
+dens(sim_noCKD_noAP, col = "black", lwd = 2, lty = 1, add = T)
+legend(
+  x = "topright",
+  legend = c("no_AP", "halfed_AP", "no_CKD", "no_CKD_no_AP"),
+  lty = c(2, 3, 4, 1),
+  lwd = 2,
+  col = c("#E77D72", "#7291e7ff", "#72e7b0ff", "black")
+)
+```
+
+
+```{r}
+#| label: prep_plot_scenario
+
+sim_observed <- sim_post(df_post, data$AP, data$CKD, data$age)
+
+scenario_list <- list(
+  observed = sim_observed,
+  no_AP = sim_no_AP,
+  halved_AP = sim_AP_lower,
+  no_CKD = sim_noCKD,
+  no_CKD_no_AP = sim_noCKD_noAP
+)
+
+n_draws <- nrow(df_post)
+mean_BP_observed <- rowMeans(sim_observed)
+
+plot_data <- data.frame()
+
+for (scenario in names(scenario_list)) {
+  mean_BP <- rowMeans(scenario_list[[scenario]]) # population mean BP, per draw
+  diff_BP <- mean_BP - mean_BP_observed # contrast vs status quo
+
+  scenario_rows <- data.frame(
+    scenario = scenario,
+    draw = 1:n_draws,
+    mean_BP = mean_BP,
+    diff_BP = diff_BP
+  )
+  plot_data <- rbind(plot_data, scenario_rows)
+}
+
+# order of scenarios
+plot_data$scenario <- factor(plot_data$scenario, levels = names(scenario_list))
+```
+
+
+```{r}
+#| label: plot_scenario
+
+plot_data |>
+  tidyplot(x = scenario, y = mean_BP, color = scenario) |>
+  add_violin(draw_quantiles = c(0.05, 0.5, 0.95)) |>
+  adjust_y_axis_title("Population mean BP") |>
+  adjust_x_axis(rotate_labels = TRUE) |>
+  remove_legend() |>
+  adjust_size(width = 90, height = 80) |>
+  adjust_font(fontsize = 10)
+```
+
