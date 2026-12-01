@@ -252,7 +252,7 @@ $$
 
 ### Likelihood
 
-- With the first line of the model, we assume each person's observed blood pressure comes from a normal distribution. 
+With the first line of the model, we assume each person's observed blood pressure comes from a normal distribution. 
 Its mean is $\mu_i$, the *expected* BP for person $i$. $\sigma$ is the spread, so how far individual values spread around that expectation.
 
 ### Parameters and priors
@@ -351,6 +351,15 @@ m_AP_BP <- ulam(
   data = data,
   chains = 4,
   iter = 1000
+)
+```
+
+```{r}
+#| echo: false
+
+saveRDS(
+  m_AP_BP,
+  "/Users/paulinasell/Documents/Website/posts/statistical-rethinking/workflow/m_AP_BP.rds"
 )
 ```
 
@@ -497,7 +506,6 @@ for (i in 1:n_samples) {
 }
 ```
 
-
 Now we summarise the draws so that we can plot them.
 We open another array and fill it with the specified quantiles of predicted BP for every AP value and CKD status.
 
@@ -525,6 +533,7 @@ bp_summary <- summarise_draws(pred_bp, APseq)
 ```
 
 Now we first open the plot and define the dimensions and axis titles, then we run a `for` loop over CKD status and add both the shaded area between the 10th and 90th quantile and the posterior median.
+Done!
 
 ```{r}
 #| label: posterior_plot
@@ -559,17 +568,21 @@ legend(
 ```
 
 # Postprocessing
-## Downstream quantities
+## Counterfactual scenarios
 
-What if AP was 0 for everybody?
+One nice thing you can do with these posterior samples is counterfactual scenarios.
+We can just calculate how the predicted BP would change when there was less or no air pollution.
+Or when we were able to prevent all CKD!
 
+### Simulation
+
+We first define a function that we can later use to simulate all kinds of different scenarios.
 ```{r}
 #| label: post_pred_AP_0
 
 n <- length(data$age)
 
 df_post <- data.frame(post_samples)
-
 
 sim_post <- function(df_post, AP, CKD, age) {
   n <- length(age)
@@ -590,11 +603,21 @@ sim_post <- function(df_post, AP, CKD, age) {
   }
   out
 }
+```
 
+Then we'll start by simulating the observed BP so that we can compare the other scenarios to it.
+
+```{r}
+sim_observed <- sim_post(df_post, data$AP, data$CKD, data$age)
+```
+
+Now let's simulate a world without air pollution!
+
+```{r}
 sim_no_AP <- sim_post(df_post, rep(0, n), data$CKD, data$age)
 ```
 
-What if AP was reduced by 50% for everyone?
+And what if AP was reduced by 50% for everyone?
 
 ```{r}
 #| label: post_pred_AP_0_2
@@ -620,39 +643,30 @@ What if we prevented all CKD and reduced AP to zero?
 sim_noCKD_noAP <- sim_post(df_post, rep(0, n), rep(1, n), data$age)
 ```
 
-Plot the scenarios: 
+### Plotting
 
+Let's make plots in order to compare the different scenarios. 
 
-```{r}
-#| label: plot_dens_post_pred
+`sim_observed` has `r dim(sim_observed)[1]` rows (samples from MCMC) and `r dim(sim_observed)[2]` columns (number of simulated individuals).
+We can decide now what dimension to average over, depending on which question we want to answer.
+Here, we'll compare both.
 
-dens(sim_no_AP, col = "#E77D72", lwd = 2, lty = 2, xlim = c(120, 160))
-dens(sim_AP_lower, col = "#7291e7ff", lwd = 2, lty = 3, add = T)
-dens(sim_noCKD, col = "#72e7b0ff", lwd = 2, lty = 4, add = T)
-dens(sim_noCKD_noAP, col = "black", lwd = 2, lty = 1, add = T)
-legend(
-  x = "topright",
-  legend = c("no_AP", "halfed_AP", "no_CKD", "no_CKD_no_AP"),
-  lty = c(2, 3, 4, 1),
-  lwd = 2,
-  col = c("#E77D72", "#7291e7ff", "#72e7b0ff", "black")
-)
-```
-
+We start by averaging over people and later we average over simulations.
+In this following code box, we also prepare our data so we can feed it in our plot nicely.
 
 ```{r}
 #| label: prep_plot_scenario
-
-sim_observed <- sim_post(df_post, data$AP, data$CKD, data$age)
+#| code-fold: true
 
 scenario_list <- list(
   observed = sim_observed,
-  no_AP = sim_no_AP,
   halved_AP = sim_AP_lower,
+  no_AP = sim_no_AP,
   no_CKD = sim_noCKD,
   no_CKD_no_AP = sim_noCKD_noAP
 )
 
+# rowMeans: average over people and keep the MCMC draws
 n_draws <- nrow(df_post)
 mean_BP_observed <- rowMeans(sim_observed)
 
@@ -660,7 +674,7 @@ plot_data <- data.frame()
 
 for (scenario in names(scenario_list)) {
   mean_BP <- rowMeans(scenario_list[[scenario]]) # population mean BP, per draw
-  diff_BP <- mean_BP - mean_BP_observed # contrast vs status quo
+  diff_BP <- mean_BP - mean_BP_observed # contrast
 
   scenario_rows <- data.frame(
     scenario = scenario,
@@ -673,18 +687,91 @@ for (scenario in names(scenario_list)) {
 
 # order of scenarios
 plot_data$scenario <- factor(plot_data$scenario, levels = names(scenario_list))
+
+# colMeans: average over MCMC draws and keep the individuals
+n_persons <- length(data$id)
+mean_BP_observed_indiv <- colMeans(sim_observed)
+
+plot_data_indiv <- data.frame()
+
+for (scenario in names(scenario_list)) {
+  mean_BP <- colMeans(scenario_list[[scenario]]) # mean BP for every individual
+  diff_BP <- mean_BP - mean_BP_observed_indiv # contrast
+
+  scenario_rows <- data.frame(
+    scenario = scenario,
+    draw = 1:n_persons,
+    mean_BP = mean_BP,
+    diff_BP = diff_BP
+  )
+  plot_data_indiv <- rbind(plot_data_indiv, scenario_rows)
+}
+
+# order of scenarios
+plot_data_indiv$scenario <- factor(
+  plot_data_indiv$scenario,
+  levels = names(scenario_list)
+)
 ```
 
+Now we're ready to plot!
 
 ```{r}
-#| label: plot_scenario
+#| label: plot_scenario_rowMeans
+#| fig-height: 5.5
+#| code-fold: true
+
+scenario_colors <- c("#666666", "#54B986", "#4DB5BC", "#FF876F", "#870052")
 
 plot_data |>
   tidyplot(x = scenario, y = mean_BP, color = scenario) |>
-  add_violin(draw_quantiles = c(0.05, 0.5, 0.95)) |>
+  add_violin() |>
+  add_mean_dash() |>
+  add_title("Population mean BP under each scenario") |>
   adjust_y_axis_title("Population mean BP") |>
   adjust_x_axis(rotate_labels = TRUE) |>
-  remove_legend() |>
-  adjust_size(width = 90, height = 80) |>
-  adjust_font(fontsize = 10)
+  adjust_size(width = 100, height = 90) |>
+  adjust_font(fontsize = 11) |>
+  adjust_colors(
+    new_colors = scenario_colors
+  ) |>
+  remove_x_axis_title() |>
+  remove_legend()
 ```
+
+This is the posterior distributions of the population mean BP under each counterfactual scenario.
+Is answers the question *how sure we are about the population mean BP*?
+We can't see any spread between individuals.
+But we can make another plot for that! 
+
+```{r}
+#| label: plot_scenario_colMeans
+#| fig-height: 5.5
+#| code-fold: true
+
+plot_data_indiv |>
+  tidyplot(x = scenario, y = mean_BP, color = scenario) |>
+  add_violin() |>
+  add_title("Mean individual BP under each scenario") |>
+  add_data_points_jitter(alpha = 0.1) |>
+  adjust_y_axis_title("Mean BP for every individual") |>
+  adjust_x_axis(rotate_labels = TRUE) |>
+  adjust_size(width = 100, height = 90) |>
+  adjust_font(fontsize = 11) |>
+  adjust_colors(
+    new_colors = scenario_colors
+  ) |>
+  remove_x_axis_title() |>
+  remove_legend()
+```
+
+In this last plot, you can really see how the mean BP differs between people who have CKD and the ones who don't have CKD.
+Everyone benefits from a reduction in AP, but the ones with CKD benefit the most.
+And finally, we can see that without any AP and CKD, the BP distribution is uniform.
+This comes directly from our data simulation where we specified `a_BP <- c(110, 120)`!
+It is just higher than this range because age still increases BP.
+
+Feel free to download and run this notebook -- there are still lots of things to be explored.
+For example, we haven't calculated contrasts between scenarios. That would for sure be interesting!
+
+Thank you for reading until here! Please let me know if you notice any typos or bugs :)
